@@ -4,6 +4,7 @@
   "type": "module",
   "description": "OpenAI-compatible API: Cloudflare Worker + GitHub Actions relay (jaat/vireonix + duck.ai)",
   "dependencies": {
-    "playwright-core": "^1.56.0"
+    "playwright-core": "^1.56.0",
+    "pdfjs-dist": "^4.10.38"
   }
 }

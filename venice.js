@@ -16,6 +16,7 @@ import { loadChromium } from "./pw.js";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import { WarmPool } from "./warmpool.js";
+import { extractText, fileBlock } from "./filetext.mjs";
 
 const URL0 = process.env.VENICE_URL || "https://venice.ai/chat/agent/";
 export const DEFAULT_MODEL = "jaatvenice";
@@ -27,6 +28,8 @@ const MAX_PROMPT = Number(process.env.VENICE_MAX_PROMPT || 40000);
 const WARM_POOL = Number(process.env.VENICE_WARM_POOL || 5);              // kitne page pehle se khule rakhne hain (MAX_PAGES jitne)
 const WARM_TTL_MS = Number(process.env.VENICE_WARM_TTL_MS || 150000);     // tayyar page itni der baad purana maano
 const WARM_ON = process.env.VENICE_WARM !== "0" && WARM_POOL > 0;         // VENICE_WARM=0 => band
+const STALL_MS = Number(process.env.VENICE_STALL_MS || 60000);     // itni der kuch na aaye to page atka maano, nayi page se ek baar dobara
+const FILE_CHARS = Math.max(1000, MAX_PROMPT - 8000);            // files ke text ke liye prompt me jagah
 const DEBUG_DIR = process.env.DUCK_DEBUG_DIR || "debug";
 
 // page ke selectors - venice badle / galat nikle to sirf yahan theek karo
@@ -42,7 +45,6 @@ const SEL = {
 
 // upload par login/upgrade maange to wall maano (nav ke "Sign up" se confuse na ho)
 const UPLOAD_WALL = /(sign (up|in)|log ?in|upgrade|create (an )?account) (to|for) (upload|attach)|(upload|attach)\w* (is |are )?(only|require\w*|need\w*|available).{0,30}(account|sign|log ?in|pro|premium|paid)/i;
-const textLike = (name, mime) => /^text\//i.test(mime || "") || /\.(txt|md|csv|tsv|json|jsonl|xml|html?|css|js|mjs|ts|tsx|jsx|py|java|c|cpp|h|go|rs|rb|php|sh|sql|ya?ml|toml|ini|log|cfg)$/i.test(name || "");
 
 // files page ke file-input / attach button se daalo. Kaise hua wo naam lautata hai, na hua to null
 async function uploadFiles(page, att) {
@@ -370,7 +372,7 @@ export class VeniceClient {
     try { return await this._chat(args, timeoutMs, false); }
     catch (e) {
       const left = timeoutMs - (Date.now() - t0);
-      if (e && (e.kind === "ratelimit" || e.kind === "challenge") && left > 70000) {
+      if (e && (e.kind === "ratelimit" || e.kind === "challenge" || e.kind === "stall") && left > 70000) {
         console.log("venice: " + e.kind + " aaya, nayi page se ek baar dobara:", String(e.message).slice(0, 100));
         try { args.onProgress && args.onProgress({ stage: "retry", ms: Date.now() - t0, detail: e.kind }); } catch {}
         await new Promise((r) => setTimeout(r, 2500));
@@ -385,7 +387,18 @@ export class VeniceClient {
     const att = (files || []).map((f) => ({ name: f.name || "file", mimeType: f.mime || "application/octet-stream", buffer: Buffer.from(String(f.b64 || ""), "base64") }));
     if (att.length && !(messages || []).some((m) => m && m.role === "user" && textOf(m.content).trim()))
       messages = [...(messages || []), { role: "user", content: "Look at the attached file(s) and tell me what is in them." }];
-    let prompt = flattenFit(messages, MAX_PROMPT);
+    // jin files ka text nikal sakta hai wo prompt me hi jati hain; baaki (photo, audio, scanned PDF) page par upload
+    const docs = [], up = [];
+    for (const f of att) {
+      const text = await extractText(f.name, f.mimeType, f.buffer, FILE_CHARS);
+      if (text) docs.push({ name: f.name, text }); else up.push(f);
+    }
+    if (docs.length) {
+      const block = fileBlock(docs, FILE_CHARS);
+      const i = messages.map((m) => m && m.role).lastIndexOf("user");
+      messages = messages.map((m, k) => (k === i ? { ...m, content: block + "\n\n" + textOf(m.content) } : m));
+    }
+    const prompt = flattenFit(messages, MAX_PROMPT);
     if (!prompt.trim()) throw new VeniceError("empty prompt", "bad_request");
     await this.ensure();
     await this.slot();
@@ -407,11 +420,11 @@ export class VeniceClient {
       page = w.page;
       const box = w.box;
 
-      if (att.length) {
-        const mb = att.reduce((a, f) => a + f.buffer.length, 0) / 1048576;
-        prog("uploading", { detail: att.length + " file, " + mb.toFixed(1) + "MB" });
+      if (up.length) {
+        const mb = up.reduce((a, f) => a + f.buffer.length, 0) / 1048576;
+        prog("uploading", { detail: up.length + " file, " + mb.toFixed(1) + "MB" });
         let how = null, why = "";
-        try { how = await uploadFiles(page, att); } catch (e) { why = String((e && e.message) || e).slice(0, 120); }
+        try { how = await uploadFiles(page, up); } catch (e) { why = String((e && e.message) || e).slice(0, 120); }
         if (how) {
           await page.waitForTimeout(Math.min(15000, 1500 + mb * 1500)); // upload/preview poora hone do
           const bt = (await page.innerText("body").catch(() => "")).slice(0, 4000);
@@ -420,10 +433,7 @@ export class VeniceClient {
         if (how) prog("uploaded", { detail: how });
         else {
           await this.debug(page, "upload-fail");
-          const tx = att.filter((f) => textLike(f.name, f.mimeType));
-          if (tx.length !== att.length) throw new VeniceError("jaatvenice me file upload nahi ho paya (guest mode me band ho sakta hai) " + why + " | " + (await pageInfo(page)).slice(0, 250), "error");
-          prog("upload-fallback", { detail: "text files prompt me inline kiye" });
-          prompt = tx.map((f) => "[Attached file: " + f.name + "]\n" + f.buffer.toString("utf8").slice(0, 30000) + "\n[end of file]").join("\n\n") + "\n\n" + prompt;
+          throw new VeniceError("jaatvenice me ye file nahi padhi ja saki: " + up.map((f) => f.name).join(", ") + " " + why, "error");
         }
       }
 
@@ -433,12 +443,12 @@ export class VeniceClient {
       await page.keyboard.press("Enter");
       // Enter se na bhej paye to send button
       await page.waitForTimeout(600);
-      try { const sb = page.locator(SEL.send).first(); if ((await sb.count()) && (await box.innerText().catch(() => "")).trim().length > 5) await sb.click({ timeout: 1500 }); } catch {}
+      try { const sb = page.locator(SEL.send).first(); if ((await sb.count()) && (await box.inputValue().catch(() => box.innerText()).catch(() => "")).trim().length > 5) await sb.click({ timeout: 1500 }); } catch {}
 
       prog("prompt-sent", { chars: prompt.length });
       const flat = prompt.replace(/\s+/g, " ").trim();
       const probe = flat.slice(0, 40).trim(), tailProbe = flat.slice(-40).trim();
-      let last = "", stable = 0, started = false, via = "";
+      let last = "", stable = 0, started = false, via = "", lastMove = Date.now();
       while (Date.now() < deadline) {
         if (shouldStop && (await shouldStop())) {
           prog("cancelled", { chars: last.length });
@@ -451,6 +461,14 @@ export class VeniceClient {
         if (txt) { started = true; via = r.via; }
         if (txt && txt !== last && Date.now() - lastGen > 1500) { lastGen = Date.now(); prog("generating", { chars: txt.length, preview: txt.slice(-200) }); }
         const generating = (await page.locator(SEL.stop).count().catch(() => 0)) > 0;
+        // pehli baar bhejne par page kabhi atak jata hai (sawaal jata hi nahi / jawab shuru nahi hota). Pehle user ko /cancel karke
+        // dobara bhejna padta tha; ab wahi kaam yahan apne aap hota hai (ek hi baar; "Thinking" lamba ho to 2x sabar).
+        if (txt !== last) lastMove = Date.now();
+        if (!fresh && txt.length < 40 && Date.now() - lastMove > (generating ? 2 : 1) * STALL_MS && deadline - Date.now() > 75000) {
+          await this.debug(page, "stall");
+          this.pool.flush();
+          throw new VeniceError("jaatvenice page atak gaya", "stall");
+        }
         if (txt && txt === last && !generating) {
           if (++stable >= 6) { prog("done", { chars: txt.length, detail: "via " + via }); await this.guard(txt, page); return completion(DEFAULT_MODEL, cleanAnswer(txt)); }
         } else stable = 0;
