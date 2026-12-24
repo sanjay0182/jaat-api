@@ -34,7 +34,7 @@ jobs:
               --jq '.workflow_runs[10:][].id' \
             | xargs -r -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/runs/{}" ) >/dev/null 2>&1 &
           # playwright-core pehle poora install (foreground, ek hi baar): runner ke loaders adhoora node_modules na dekhen
-          npm i --no-audit --no-fund --no-save playwright-core@^1.56.0 >/dev/null 2>&1 || echo "playwright install fail (loader dobara koshish karega)"
+          npm i --no-audit --no-fund --no-save playwright-core@^1.56.0 pdfjs-dist@^4.10.38 >/dev/null 2>&1 || echo "playwright install fail (loader dobara koshish karega)"
           if [ "$DUCK_HEADED" = "1" ]; then xvfb-run -a node runner.js; else node runner.js; fi
       - name: debug files (screenshot) upload
         if: always()
